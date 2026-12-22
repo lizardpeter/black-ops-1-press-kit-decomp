@@ -4,11 +4,14 @@
 #endif
 #include "presskit/hit_test.hpp"
 #include "presskit/background.hpp"
+#include "presskit/sound.hpp"
 #include <QApplication>
 #include <QWidget>
 #include <QPainter>
 #include <QMediaPlayer>
 #include <QAudioOutput>
+#include <QAudioDevice>
+#include <QMediaDevices>
 #include <QVideoSink>
 #include <QVideoFrame>
 #include <QDesktopServices>
@@ -21,6 +24,8 @@
 #include <QMouseEvent>
 #include <QKeyEvent>
 #include <QCache>
+#include <QFontDatabase>
+#include <memory>
 #include <QDebug>
 #include <algorithm>
 #include <cstdlib>
@@ -32,18 +37,31 @@ class PressKit : public QWidget {
     Launcher launcher;
     Timeline timeline;
     Background background;
-    QMediaPlayer player, music, fx;
-    QAudioOutput audio, musicAudio, fxAudio;
+    QMediaPlayer player;
+    QAudioOutput audio;
+    // Each cue has its own voice, like Flash event sounds, so they can overlap.
+    struct Voice { Cue cue; QAudioOutput output; QMediaPlayer player; bool started=false; };
+    std::vector<std::unique_ptr<Voice>> voices;
+#ifdef PRESSKIT_ENHANCED_CPP
+    QMediaPlayer music;
+    QAudioOutput musicAudio;
+#endif
     QVideoSink sink;
     QTimer timer;
     QElapsedTimer clock;
     QCache<int,QImage> frames{10}, backgroundFrames{10};
-    QImage videoChrome, galleryChrome;
+    // Settled frames and control bars with every button resting, over or down.
+    QImage menuState[2]; int menuStateFrame=0;
+    QImage videoChrome[3], galleryChrome[3], playSkin[3], pauseSkin[3], handleSkin;
+    QFont counterFont;
     bool layered=false;
     QImage shell, videoImage, screenshot;
     bool launched=false,smoke=false,videoSeen=false;
     double frameCredit=0, controlsY=1356;
-    Hit hover{};
+    std::optional<QPointF> mouse;
+    Hit over{}, captured{};
+    bool pressed=false, dragging=false;
+    double dragOffset=0, dragFraction=0;
     QString error;
 public:
     explicit PressKit(QString path,bool testing):root(QDir(path).absolutePath()),smoke(testing){
@@ -55,11 +73,24 @@ public:
         resize(1280,720);setMouseTracking(true);setFocusPolicy(Qt::StrongFocus);
         shell.load(root+"/art/launcher/1.png");
         layered=QFileInfo::exists(root+"/art/foreground/75.png")&&QFileInfo::exists(root+"/art/background/221.png");
-        videoChrome.load(root+"/art/video_controls/1.png");galleryChrome.load(root+"/art/gallery_controls/1.png");
-        player.setAudioOutput(&audio);player.setVideoSink(&sink);
-        music.setAudioOutput(&musicAudio);fx.setAudioOutput(&fxAudio);
-        musicAudio.setVolume(0.65f);fxAudio.setVolume(0.85f);
-        if(smoke){audio.setMuted(true);musicAudio.setMuted(true);fxAudio.setMuted(true);}
+        const char* states[]{"","_over","_down"};const char* skins[]{"up","over","down"};
+        for(int i=0;i<3;++i){
+            videoChrome[i].load(root+"/art/video_controls"+states[i]+"/1.png");
+            galleryChrome[i].load(root+"/art/gallery_controls"+states[i]+"/1.png");
+            playSkin[i].load(root+"/art/skins/play_"+skins[i]+".png");
+            pauseSkin[i].load(root+"/art/skins/pause_"+skins[i]+".png");
+        }
+        handleSkin.load(root+"/art/skins/seek_handle.png");
+        const int font=QFontDatabase::addApplicationFont(root+"/art/skins/counter.ttf");
+        if(font>=0&&!QFontDatabase::applicationFontFamilies(font).isEmpty())counterFont=QFont(QFontDatabase::applicationFontFamilies(font).first());
+        counterFont.setPixelSize(16);
+        connectAudio(player,audio);player.setVideoSink(&sink);audio.setMuted(smoke);
+#ifdef PRESSKIT_ENHANCED_CPP
+        // Bug B0002: loop the ambience as the original scripts meant to, at the
+        // level the original plays that sound.
+        connectAudio(music,musicAudio);musicAudio.setMuted(smoke);
+        musicAudio.setVolume(float(cue_level(ambience_cue,0).left));
+#endif
         connect(&sink,&QVideoSink::videoFrameChanged,this,[this](const QVideoFrame& frame){
             if(frame.isValid()){videoImage=frame.toImage();videoSeen=!videoImage.isNull();update();}
         });
@@ -76,7 +107,11 @@ public:
     }
     bool assetsReady(){
         if(shell.isNull()||shell.size()!=QSize(500,300))return false;
-        for(int i=1;i<=105;++i){QImage f(root+"/art/presskit/"+QString::number(i)+".png");if(f.isNull()||f.size()!=QSize(1280,720))return false;}
+        if(!layered)return false;
+        for(int i=1;i<=105;++i){QImage f(root+"/art/foreground/"+QString::number(i)+".png");if(f.isNull()||f.size()!=QSize(1280,720))return false;}
+        for(int f:{75,81,91,101})for(const char* s:{"over","down"})if(!QFileInfo::exists(root+"/art/foreground_"+s+"/"+QString::number(f)+".png"))return false;
+        for(int i=0;i<3;++i)if(videoChrome[i].isNull()||galleryChrome[i].isNull()||playSkin[i].isNull()||pauseSkin[i].isNull())return false;
+        if(handleSkin.isNull())return false;
         for(auto p:{intro_path,*video_path(1),*video_path(2),*video_path(4),*video_path(5),*video_path(6)})
             if(!QFileInfo::exists(root+"/"+qs(p)))return false;
         return QFileInfo::exists(root+"/payload/screens/screens.xml");
@@ -117,6 +152,34 @@ public:
             });p2->start(50);
         });poll->start(50);
     }
+    // Scripted tour through real mouse events, saving each screen for review.
+    void capture(QString dir){
+        QDir().mkpath(dir);auto* t=new QTimer(this);auto step=std::make_shared<int>(0);
+        auto send=[this](QEvent::Type type,double x,double y){
+            const double s=std::min(width()/1280.0,height()/720.0);QPointF q((width()-1280*s)/2+x*s,(height()-720*s)/2+y*s);
+            QMouseEvent e(type,q,mapToGlobal(q),type==QEvent::MouseMove?Qt::NoButton:Qt::LeftButton,type==QEvent::MouseButtonPress?Qt::LeftButton:Qt::NoButton,Qt::NoModifier);
+            QApplication::sendEvent(this,&e);
+        };
+        auto click=[=](double x,double y){send(QEvent::MouseMove,x,y);send(QEvent::MouseButtonPress,x,y);send(QEvent::MouseButtonRelease,x,y);};
+        auto save=[=,this](const char* name){repaint();if(!grab().save(dir+"/"+name+".png"))qApp->exit(12);};
+        connect(t,&QTimer::timeout,this,[=,this]{
+            switch((*step)++){
+            case 0:click(533,436);break;
+            case 1:save("intro");player.stop();timeline.intro_complete();break;
+            case 11:send(QEvent::MouseMove,700,15);save("welcome");send(QEvent::MouseMove,327,190);save("nav-over");send(QEvent::MouseButtonPress,327,190);save("nav-down");
+                   send(QEvent::MouseMove,700,15);send(QEvent::MouseButtonRelease,700,15);if(timeline.scene()!=Scene::welcome)qApp->exit(10);click(327,310);break;
+            case 12:send(QEvent::MouseMove,620,250);save("trailer-over");click(620,250);break;
+            case 14:send(QEvent::MouseMove,640,600);break;
+            case 15:send(QEvent::MouseMove,245,controlsY+15);save("video-controls");
+                   {const double x=seek_handle_x(position());send(QEvent::MouseMove,x,controlsY+52);send(QEvent::MouseButtonPress,x,controlsY+52);send(QEvent::MouseMove,640,controlsY+52);send(QEvent::MouseButtonRelease,640,controlsY+52);}break;
+            case 16:send(QEvent::MouseMove,650,600);save("video-seeked");if(std::abs(position()-.5)>.1){qCritical()<<"seek failed"<<position();qApp->exit(11);}click(1010,controlsY+15);break;
+            case 17:click(327,430);break;
+            case 18:send(QEvent::MouseMove,580,200);save("thumbnail-over");click(580,200);break;
+            case 19:send(QEvent::MouseMove,640,600);break;
+            case 20:send(QEvent::MouseMove,420,controlsY+15);save("gallery-controls");qApp->exit(timeline.gallery.total==20?0:13);break;
+            }
+        });t->start(1000);
+    }
 protected:
     void paintEvent(QPaintEvent*) override {
         QPainter p(this);p.fillRect(rect(),Qt::black);p.setRenderHint(QPainter::SmoothPixmapTransform);
@@ -138,42 +201,70 @@ protected:
                 frames.insert(timeline.frame,img);
             }
             if(auto* img=frames.object(timeline.frame))p.drawImage(QRectF(0,0,1280,720),*img);
+            const auto [h,down]=visual();const auto area=bounds(h);
+            if(!area.isEmpty()){
+                if(menuStateFrame!=timeline.frame){
+                    menuStateFrame=timeline.frame;const auto file="/"+QString::number(timeline.frame)+".png";
+                    menuState[0].load(root+"/art/foreground_over"+file);menuState[1].load(root+"/art/foreground_down"+file);
+                }
+                // Replace the button's pixels: its resting art must not show through.
+                p.save();p.setClipRect(area);
+                if(layered)if(auto* bg=backgroundFrames.object(background.frame))p.drawImage(QRectF(0,0,1280,720),*bg);
+                p.drawImage(QRectF(0,0,1280,720),menuState[down]);p.restore();
+            }
         }
         if(scene==Scene::video_player||scene==Scene::gallery)drawControls(p,scene);
         if(!error.isEmpty()){p.setPen(Qt::white);p.drawText(QRectF(40,40,1200,80),Qt::TextWordWrap,error);}
     }
     void mouseMoveEvent(QMouseEvent* e) override{
-        if(launched&&(timeline.scene()==Scene::video_player||timeline.scene()==Scene::gallery)){timeline.controls.mouse_activity();setCursor(Qt::ArrowCursor);}
-        const auto h=hit(e->position());
-        if(h.kind!=hover.kind||h.id!=hover.id){
-            hover=h;if(launched&&h.kind!=HitKind::none&&h.kind!=HitKind::seek)playFx(28);
-            if(h.kind!=HitKind::none)setCursor(Qt::PointingHandCursor);
-            else if(!launched||timeline.scene()!=Scene::intro)setCursor(Qt::ArrowCursor);
+        mouse=e->position();activity();
+        if(dragging){
+            dragFraction=seek_fraction(stage(*mouse).x()-dragOffset);
+            player.setPosition(qint64(player.duration()*dragFraction));
+        }else if(!pressed)enter(hit(*mouse));
+        updateCursor();update();
+    }
+    void leaveEvent(QEvent*) override{if(!pressed){mouse.reset();over={};}update();}
+    void mousePressEvent(QMouseEvent* e) override{
+        if(e->button()!=Qt::LeftButton)return;
+        mouse=e->position();activity();
+        over=captured=hit(*mouse);pressed=true;
+        if(auto cue=press_cue(captured))play(*cue);
+        if(captured.kind==HitKind::seek&&player.duration()>0){
+            const double x=stage(*mouse).x(),handle=seek_handle_x(position());
+            if(std::abs(x-handle)<=37.5){dragging=true;dragOffset=x-handle;dragFraction=position();}
+#ifdef PRESSKIT_ENHANCED_CPP
+            else{dragging=true;dragOffset=0;dragFraction=seek_fraction(x);player.setPosition(qint64(player.duration()*dragFraction));}
+#endif
         }
+        update();
     }
     void mouseReleaseEvent(QMouseEvent* e) override{
-        if(e->button()!=Qt::LeftButton)return;
-        if(launched)timeline.controls.mouse_activity();
-        const auto h=hit(e->position());
-        switch(h.kind){
+        if(e->button()!=Qt::LeftButton||!pressed)return;
+        mouse=e->position();activity();
+        const auto h=hit(*mouse);const bool release=h.kind!=HitKind::none&&same(h,captured);
+        pressed=dragging=false;
+        if(!release)enter(h);
+        over=h;
+        // onRelease runs only when the press began on the same button.
+        if(release)switch(h.kind){
         case HitKind::accept:start();break;
         case HitKind::decline:launcher.decline();close();break;
-        case HitKind::wallpaper_menu:timeline.navigate(WelcomeControl::wallpaper);playFx(2);break;
-        case HitKind::videos_menu:timeline.navigate(WelcomeControl::videos);playFx(2);break;
-        case HitKind::screens_menu:timeline.navigate(WelcomeControl::screens);playFx(2);break;
+        case HitKind::wallpaper_menu:timeline.navigate(WelcomeControl::wallpaper);break;
+        case HitKind::videos_menu:timeline.navigate(WelcomeControl::videos);break;
+        case HitKind::screens_menu:timeline.navigate(WelcomeControl::screens);break;
         case HitKind::website:timeline.navigate(WelcomeControl::website);break;
         case HitKind::quit:timeline.navigate(WelcomeControl::close);break;
         case HitKind::wallpaper:timeline.select_wallpaper(h.id);break;
-        case HitKind::trailer:if(timeline.select_video(h.id))playFx(154);break;
+        case HitKind::trailer:timeline.select_video(h.id);break;
         case HitKind::thumbnail:timeline.select_screenshot(h.id);break;
         case HitKind::close_media:timeline.close_media();break;
         case HitKind::previous:loadImage(timeline.gallery.previous_release());break;
         case HitKind::next:loadImage(nextImage());break;
-        case HitKind::play_pause:if(player.playbackState()==QMediaPlayer::PlayingState)player.pause();else player.play();break;
-        case HitKind::seek:{const auto pt=stage(e->position());player.setPosition(qint64(player.duration()*std::clamp((pt.x()-241)/785,0.0,1.0)));break;}
+        case HitKind::play_pause:togglePlayback();break;
         default:break;
         }
-        dispatch();update();
+        dispatch();updateCursor();update();
     }
     void keyPressEvent(QKeyEvent* e) override{
         if(!launched){if(e->key()==Qt::Key_Return)start();else if(e->key()==Qt::Key_Escape)close();return;}
@@ -183,11 +274,46 @@ protected:
             if(e->key()==Qt::Key_Left)loadImage(timeline.gallery.key_down(37));
             else if(e->key()==Qt::Key_Right)loadImage(nextImage());
         }else if(timeline.scene()==Scene::video_player&&e->key()==Qt::Key_Space){
-            if(player.playbackState()==QMediaPlayer::PlayingState)player.pause();else player.play();
+            togglePlayback();
         }
         dispatch();update();
     }
 private:
+    // Qt's FFmpeg backend crashes rendering to a machine without any sound device.
+    static void connectAudio(QMediaPlayer& p,QAudioOutput& out){if(!QMediaDevices::audioOutputs().isEmpty())p.setAudioOutput(&out);}
+    static bool same(const Hit& a,const Hit& b){return a.kind==b.kind&&a.id==b.id;}
+    bool inPlayer() const{return launched&&(timeline.scene()==Scene::video_player||timeline.scene()==Scene::gallery);}
+    void activity(){if(inPlayer())timeline.controls.mouse_activity();}
+    void enter(const Hit& h){if(same(h,over))return;over=h;if(auto cue=hover_cue(h))play(*cue);}
+    double position() const{return player.duration()>0?double(player.position())/player.duration():0;}
+    void togglePlayback(){if(player.playbackState()==QMediaPlayer::PlayingState)player.pause();else player.play();}
+    // Button to draw as hovered and whether it is held; while one button is
+    // captured no other button reacts.
+    std::pair<Hit,bool> visual() const{
+        const Hit h=mouse?hit(*mouse):Hit{};
+        if(!pressed)return {h,false};
+        return same(h,captured)?std::pair{h,true}:std::pair{Hit{},false};
+    }
+    // Drawn area of a menu button: the original masks and button shapes.
+    QRectF bounds(const Hit& h) const{
+        switch(h.kind){
+        case HitKind::wallpaper_menu:return {232,137,190,110};
+        case HitKind::videos_menu:return {232,259,190,110};
+        case HitKind::screens_menu:return {232,381,190,110};
+        case HitKind::website:return {233,542,188,54};
+        case HitKind::quit:return {1089,24,21,21};
+        case HitKind::wallpaper:{auto o=wallpaper_origin(h.id);return {o->x,o->y,87,29};}
+        case HitKind::trailer:{auto o=trailer_origin(h.id);return {o->x,o->y,172,96};}
+        case HitKind::thumbnail:{auto o=screenshot_origin(h.id);return {o->x,o->y,102,90};}
+        default:return {};
+        }
+    }
+    void updateCursor(){
+        bool hidden=false;
+        if(launched)hidden=inPlayer()?!timeline.controls.cursor.mouse_visible:timeline.frame<75;
+        const auto shape=hidden?Qt::BlankCursor:mouse&&hit(*mouse).kind!=HitKind::none?Qt::PointingHandCursor:Qt::ArrowCursor;
+        if(cursor().shape()!=shape)setCursor(shape);
+    }
     QPointF stage(QPointF p) const{
         double s=std::min(width()/1280.0,height()/720.0);
         if(s<=0)return {};
@@ -201,14 +327,21 @@ private:
         return menu_hit(timeline.scene(),pt.x(),pt.y());
     }
     void advance(){
-        auto ms=clock.restart();if(!launched)return;
+        auto ms=clock.restart();updateVoices();if(!launched)return;
         frameCredit+=std::min<qint64>(ms,250);
         while(frameCredit>=1000.0/24){
             frameCredit-=1000.0/24;
             int old=timeline.frame;timeline.tick();
             if(old!=timeline.frame){
-                if(timeline.frame==2)playFx(52);
-                if(timeline.frame==56){background=Background{};startMusic();}
+                if(timeline.frame==2)play(reel_cue);
+                if(timeline.frame==56){
+                    background=Background{};
+#ifdef PRESSKIT_ENHANCED_CPP
+                    startMusic();
+#else
+                    play(ambience_cue);
+#endif
+                }
                 if(timeline.frame==95||timeline.frame==105)controlsY=timeline.frame==95?1356:1346;
                 dispatch();
             }
@@ -216,19 +349,33 @@ private:
             if(timeline.scene()==Scene::gallery||timeline.scene()==Scene::video_player){
                 timeline.controls.enter_frame(720);
                 controlsY=slide_step(controlsY,timeline.controls.target_y);
-                if(!timeline.controls.cursor.mouse_visible)setCursor(Qt::BlankCursor);
-            }else setCursor(timeline.scene()==Scene::intro?Qt::BlankCursor:Qt::ArrowCursor);
+            }
         }
-        update();
+        updateCursor();update();
     }
-    void playFx(int id){
-        auto file=root+"/art/sounds/"+QString::number(id)+".mp3";
-        if(QFileInfo::exists(file)){fx.stop();fx.setSource(QUrl::fromLocalFile(file));fx.play();}
+    void play(const Cue& cue){
+        auto v=std::make_unique<Voice>();v->cue=cue;
+        connectAudio(v->player,v->output);v->output.setMuted(smoke);level(*v);
+        v->player.setSource(QUrl::fromLocalFile(root+"/art/sounds/"+QString::number(cue.sound)+".mp3"));
+        v->player.play();voices.push_back(std::move(v));
     }
+    // Qt has one volume per output; the authored channels differ by at most 4%.
+    static void level(Voice& v){
+        const auto l=cue_level(v.cue,v.player.position()/1000.0);v.output.setVolume(float((l.left+l.right)/2));
+    }
+    void updateVoices(){
+        for(auto& v:voices){level(*v);v->started|=v->player.playbackState()==QMediaPlayer::PlayingState;}
+        std::erase_if(voices,[](const auto& v){
+            const auto end=cue_end(v->cue);
+            return v->player.error()!=QMediaPlayer::NoError||(end&&v->player.position()>=*end*1000)||(v->started&&v->player.playbackState()==QMediaPlayer::StoppedState);
+        });
+    }
+#ifdef PRESSKIT_ENHANCED_CPP
     void startMusic(){
-        auto file=root+"/art/sounds/1.mp3";
-        if(QFileInfo::exists(file)&&music.playbackState()!=QMediaPlayer::PlayingState){music.setLoops(QMediaPlayer::Infinite);music.setSource(QUrl::fromLocalFile(file));music.play();}
+        if(music.playbackState()==QMediaPlayer::PlayingState)return;
+        music.setLoops(QMediaPlayer::Infinite);music.setSource(QUrl::fromLocalFile(root+"/art/sounds/1.mp3"));music.play();
     }
+#endif
     void play(std::string_view path){
         error.clear();videoImage=QImage{};videoSeen=false;
         player.setSource(QUrl::fromLocalFile(root+"/"+qs(path)));player.play();
@@ -237,8 +384,14 @@ private:
         for(auto e:timeline.take_effects())switch(e.kind){
         case EffectKind::play_intro:case EffectKind::play_video:play(e.value);break;
         case EffectKind::stop_video:player.stop();videoImage=QImage{};break;
+#ifdef PRESSKIT_ENHANCED_CPP
         case EffectKind::start_music:startMusic();break;
         case EffectKind::stop_music:music.stop();break;
+#else
+        // Bug B0002: frame 91 calls start/stop on `music`, which neither movie
+        // ever defines, so in the original these calls do nothing.
+        case EffectKind::start_music:case EffectKind::stop_music:break;
+#endif
         case EffectKind::load_screens_xml:loadXml();break;
         case EffectKind::open_url:
             if(!smoke){auto s=qs(e.value);QDesktopServices::openUrl(s.startsWith("http")?QUrl(s):QUrl::fromLocalFile(root+"/"+s));}break;
@@ -276,25 +429,34 @@ private:
         timeline.gallery.loaded=timeline.gallery.filesize=QFileInfo(file).size();
     }
     void drawControls(QPainter& p,Scene scene){
-        // Interim native chrome. Button locations and animation use original values,
-        // but original button artwork must be layered in a later pass.
+        const bool gallery=scene==Scene::gallery;
+        const auto [h,down]=visual();const int state=h.kind==HitKind::none?0:down?2:1;
         p.save();p.translate(200,controlsY);
-        const auto& chrome=scene==Scene::gallery?galleryChrome:videoChrome;
-        if(!chrome.isNull())p.drawImage(QPointF(0,0),chrome);
-        else p.fillRect(QRectF(0,-6,880,88),QColor(10,10,10,220));
-        p.setPen(Qt::white);p.setFont(QFont("Sans Serif",14));
-        if(chrome.isNull())p.drawText(QRectF(761,0,103,31),Qt::AlignCenter,"CLOSE");
-        if(scene==Scene::gallery){
-            if(chrome.isNull())p.drawText(QRectF(15,0,112,31),Qt::AlignCenter,"PREVIOUS");
-            if(chrome.isNull())p.drawText(QRectF(165,0,115,31),Qt::AlignCenter,"NEXT");
-            p.drawText(chrome.isNull()?QRectF(300,0,440,31):QRectF(665,0,90,31),Qt::AlignCenter,QString::fromStdString(picture_num(timeline.gallery.index,timeline.gallery.total)));
+        const auto* chrome=gallery?galleryChrome:videoChrome;
+        p.drawImage(QPointF(0,0),chrome[0]);
+        auto button=[&](HitKind kind,const QRectF& area){
+            if(h.kind!=kind)return;
+            // Swap in the over/down pixels; the resting art must not show through.
+            p.save();p.setClipRect(area);
+            if(gallery){if(!screenshot.isNull())p.drawImage(QRectF(-200,-controlsY,1280,720),screenshot);}
+            else if(!videoImage.isNull())p.drawImage(QRectF(-200,-controlsY,1280,720),videoImage);
+            p.drawImage(QPointF(0,0),chrome[state]);p.restore();
+        };
+        button(HitKind::close_media,{760,-1,106,33});
+        QString text;
+        if(gallery){
+            button(HitKind::previous,{14,-1,114,33});button(HitKind::next,{164,-1,117,33});
+            text=QString::fromStdString(picture_num(timeline.gallery.index,timeline.gallery.total));
         }else{
-            p.drawText(QRectF(15,0,112,31),Qt::AlignCenter,player.playbackState()==QMediaPlayer::PlayingState?"PAUSE":"PLAY");
-            auto v=video_control_frame(controlsY,timeline.controls.target_y,player.position()/1000.0,player.duration()/1000.0);
-            p.drawText(chrome.isNull()?QRectF(300,0,440,31):QRectF(628,0,126,31),Qt::AlignCenter,QString::fromStdString(v.display));
-            p.fillRect(QRectF(41,56,785,5),QColor(90,90,90));
-            if(player.duration()>0)p.fillRect(QRectF(41,56,785.0*player.position()/player.duration(),5),Qt::white);
+            const auto* skin=player.playbackState()==QMediaPlayer::PlayingState?pauseSkin:playSkin;
+            p.drawImage(QPointF(15,0),skin[h.kind==HitKind::play_pause?state:0]);
+            const double at=dragging?dragFraction:position();
+            p.drawImage(QPointF(seek_handle_x(at)-200-handleSkin.width()/2.0,48),handleSkin);
+            text=QString::fromStdString(video_control_frame(controlsY,timeline.controls.target_y,player.position()/1000.0,player.duration()/1000.0).display);
         }
+        // Original text fields: 16 px Molot, right edge 741, baseline 21/20.
+        p.setFont(counterFont);p.setPen(gallery?QColor(17,31,41):QColor(Qt::black));
+        p.drawText(QPointF(741-QFontMetricsF(counterFont).horizontalAdvance(text),gallery?20.1:21.1),text);
         p.restore();
     }
 };
@@ -304,6 +466,7 @@ int main(int argc,char** argv){
     if(argc<2){qCritical()<<"Usage: presskit_player <prepared-original-assets-directory> [--smoke]";return 1;}
     const bool smoke=app.arguments().contains("--smoke");
     PressKit window(QString::fromLocal8Bit(argv[1]),smoke);window.show();
+    if(const int i=app.arguments().indexOf("--capture");i>0&&i+1<app.arguments().size())window.capture(app.arguments()[i+1]);
     if(smoke)QTimer::singleShot(0,&window,[&]{window.smokeTest();});
     return app.exec();
 }

@@ -32,6 +32,10 @@ Hit menu_hit(Scene scene,double x,double y){
     }
     return {};
 }
+// positionHandle: bar x 204 + handleLeftMargin 37, travel 872-37-37. The handle
+// art is centred on this point.
+double seek_handle_x(double fraction){return 241+798*(fraction<0?0:fraction>1?1:fraction);}
+double seek_fraction(double handle_x){const double f=(handle_x-241)/798;return f<0?0:f>1?1:f;}
 Hit media_hit(Scene scene,double x,double y,double cy){
     if(scene!=Scene::video_player&&scene!=Scene::gallery)return {};
     if(inside(x,y,961,cy,102.95,31))return {HitKind::close_media};
@@ -39,10 +43,10 @@ Hit media_hit(Scene scene,double x,double y,double cy){
         if(inside(x,y,215,cy,112,31))return {HitKind::previous};
         if(inside(x,y,365,cy,114.6,31))return {HitKind::next};
     }else{
-        // Adobe component buttons lack authored DefineButton2 hit bounds.
-        // Provisional native control area, not asserted as original.
-        if(inside(x,y,215,cy,112,31))return {HitKind::play_pause};
-        if(inside(x,y,241,cy+48,785,24))return {HitKind::seek};
+        // Component skins: play/pause (66x31) placed at x=15, seek bar art
+        // (872x10) at (4,48). Only the bar's 75 px handle is draggable.
+        if(inside(x,y,215,cy,66,31))return {HitKind::play_pause};
+        if(inside(x,y,204,cy+48,872,10))return {HitKind::seek};
     }
     return {};
 }

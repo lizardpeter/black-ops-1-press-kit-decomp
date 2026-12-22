@@ -4,4 +4,4 @@ tools/swf/display_list.py exports source-derived root and sprite timelines, char
 
 reference-render workflow exports static original SWF artwork frames using pinned FFDec as a visual comparison artifact (not a runtime dependency). Original-derived image assets remain out of git. FFDec frame renders are not proof of original interactive runtime behavior. Future faithful renderer should consume original vector shapes, images, fonts, depth masks and event state rather than treat the reference screenshots as an implementation.
 
-The first native timeline host is implemented in src/timeline.cpp. Native rendering and hit-testing are not yet implemented.
+The timeline is in faithful/src/timeline.cpp and hit-testing in faithful/src/hit_test.cpp. The Qt player draws exported frames; enhanced-rust draws the original vector and bitmap data directly.

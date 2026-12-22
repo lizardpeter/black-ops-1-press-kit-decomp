@@ -1,5 +1,21 @@
-# Native player (first integration)
-C++17, Qt 6 Widgets and Multimedia. No Adobe runtime, Flash VM, or original projector at execution time. The original artwork is currently baked offline into 106 source-derived frame PNGs; the C++ timeline selects these frames. Native host reads original media through Qt, dispatches native playback and gallery events, reads the exact XML, and uses original hit-state bounds. The 5 embedded SWF MP3s are extracted without transcoding. Background playback state exists but the independent sprite compositing is not yet connected to the renderer; native controls are interim drawn chrome, not visually matched artwork. Sound envelope/loop behavior and hover artwork remain provisional. Native stage presentation uses letterboxing; original display scaling still needs comparison.
-Build with Qt6 development packages: cmake -S . -B build -DPRESSKIT_BUILD_PLAYER=ON; cmake --build build. Prepare the verified original folder with tools/fetch_payload.py and use tools/prepare_player_assets.py with the reference-render workflow's original-frame-reference artifact. Run presskit_player <prepared directory>. The CI smoke test opens original MP4 intro and trailer, exercises original frame artwork, XML and gallery via native host. Qt backend is a chosen replacement, not a decompilation of Adobe libraries.
+# C++ player
 
-Optional layered art: layer-art produces 105 transparent foreground frames with the original BG placement removed, 221 independent BG frames, and both original control sprites. Copy the original-layer-art artifact's four folders into the prepared art directory. The host uses independently timed background frames and original static control artwork when available; without it falls back to original whole-frame exports and provisional controls. Dynamic component skins, hover states, exact text and audio mixing still require verification.
+Qt 6 Widgets and Multimedia (C++20 for the host, C++17 for the library). No Flash or Adobe code at run time. Two executables share one host: `presskit_player` reproduces the original, `presskit_player_enhanced` adds the fixes in `enhanced/` and working menu music.
+
+```sh
+cmake -S . -B build -DPRESSKIT_BUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release && cmake --build build
+python3 tools/fetch_payload.py --dest originals --manifest original-hashes.tsv
+python3 tools/export_player_art.py originals prepared --ffdec path/to/ffdec.jar     # FFDec 26.5.0
+build/faithful/presskit_player prepared
+```
+
+`export_player_art.py` rasterizes script-free copies of the movie: the 105 foreground and 221 background frames, and the settled menus and control bars again with every button in its over and down state. The player shows a button's state by drawing that button's area from the matching export, so hover and press art is the original's.
+
+- **Controls:** play/pause and seek handle use the FLVPlayback skins shipped in the movie. As in the original, only the 75 px handle is draggable; the enhanced player also accepts clicks on the bar. Counters use the embedded Molot font.
+- **Buttons:** a release only counts on the button where the press began.
+- **Sound:** every cue plays with its original volume envelope on its own voice. Qt has one volume per output, so left and right (which differ by at most 4%) are averaged.
+- **Machines without a sound device** play silently.
+
+Tests: `--smoke` decodes the intro and a trailer and walks the logic. `--capture <dir>` drives a scripted tour with real mouse events and saves a picture of each screen; CI runs both.
+
+The window opens at 1280x720 with the launcher centred. The original launcher opened as a 500x300 window and switched to fullscreen, as this player does on YES PLEASE.

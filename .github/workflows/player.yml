@@ -7,12 +7,15 @@ on:
       - faithful/runtime/**
       - faithful/src/**
       - faithful/include/**
+      - faithful/CMakeLists.txt
+      - enhanced/**
       - CMakeLists.txt
       - tools/prepare_player_assets.py
+      - tools/export_player_art.py
+      - tools/swf/layers.py
       - .github/workflows/player.yml
 permissions:
   contents: read
-  actions: read
 jobs:
   player:
     runs-on: ubuntu-latest
@@ -22,29 +25,45 @@ jobs:
       - name: Install native backend
         run: |
           sudo apt-get update -qq
-          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev gstreamer1.0-plugins-good gstreamer1.0-libav
+          sudo apt-get install -y qt6-base-dev qt6-multimedia-dev default-jre-headless xvfb pulseaudio
       - name: Build native player and tests
         run: |
           cmake -S . -B build -DPRESSKIT_BUILD_PLAYER=ON -DCMAKE_BUILD_TYPE=Release
           cmake --build build -j4
           ctest --test-dir build --output-on-failure
-      - uses: actions/download-artifact@v4
-        with:
-          github-token: ${{ github.token }}
-          run-id: 45450800876
-          name: original-frame-reference
-          path: /tmp/reference
       - name: Prepare verified original media and art
         run: |
+          curl --fail --location --retry 3 -o /tmp/ffdec.zip https://github.com/jindrapetrik/jpexs-decompiler/releases/download/version26.5.0/ffdec_26.5.0.zip
+          unzip -q /tmp/ffdec.zip -d /tmp/ffdec
           python3 tools/fetch_payload.py --dest /tmp/original --manifest /tmp/original-hashes.tsv
-          python3 tools/prepare_player_assets.py /tmp/original /tmp/player --reference /tmp/reference
-      - name: Test native player with original media
+          python3 tools/export_player_art.py /tmp/original /tmp/player --ffdec "$(find /tmp/ffdec -name ffdec.jar -print -quit)"
+      - name: Test without a sound device
         env:
           QT_QPA_PLATFORM: offscreen
           QT_MEDIA_BACKEND: ffmpeg
-        run: timeout 60 build/faithful/presskit_player /tmp/player --smoke
+        run: |
+          for p in faithful/presskit_player enhanced/presskit_player_enhanced; do timeout 90 build/$p /tmp/player --smoke; done
+      - name: Tour both players with mouse input and sound
+        env:
+          QT_MEDIA_BACKEND: ffmpeg
+        run: |
+          pulseaudio --start --exit-idle-time=-1
+          pactl load-module module-null-sink sink_name=tour
+          pactl set-default-sink tour
+          for p in faithful/presskit_player enhanced/presskit_player_enhanced; do
+            timeout 120 xvfb-run -a -s "-screen 0 1280x720x24" build/$p /tmp/player --capture "/tmp/captures/$(basename $p)"
+          done
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: player-captures
+          path: /tmp/captures
+          if-no-files-found: ignore
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: native-player-linux
-          path: build/faithful/presskit_player
+          path: |
+            build/faithful/presskit_player
+            build/enhanced/presskit_player_enhanced
           retention-days: 14

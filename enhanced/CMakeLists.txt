@@ -6,6 +6,7 @@ target_link_libraries(enhanced_cpp_tests PRIVATE presskit_enhanced)
 add_test(NAME enhanced_cpp COMMAND enhanced_cpp_tests)
 
 if(PRESSKIT_BUILD_PLAYER)
+  set(CMAKE_CXX_STANDARD 20)
   find_package(Qt6 REQUIRED COMPONENTS Widgets Multimedia)
   add_executable(presskit_player_enhanced ../faithful/runtime/main.cpp)
   target_compile_definitions(presskit_player_enhanced PRIVATE PRESSKIT_ENHANCED_CPP=1)

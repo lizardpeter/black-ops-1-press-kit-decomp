@@ -3,6 +3,8 @@
 using namespace presskit;
 static void check(bool b){if(!b)std::abort();}
 int main(){
+    check(seek_handle_x(0)==241&&seek_handle_x(1)==1039&&seek_fraction(640)==0.5&&seek_fraction(0)==0);
+    check(media_hit(Scene::video_player,280,620,620).kind==HitKind::play_pause&&media_hit(Scene::video_player,282,620,620).kind==HitKind::none);
  check(launcher_hit(50,200).kind==HitKind::accept);
  check(launcher_hit(260,200).kind==HitKind::decline);
  check(launcher_hit(249,200).kind==HitKind::none);
