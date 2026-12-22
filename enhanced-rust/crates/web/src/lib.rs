@@ -1,5 +1,5 @@
 #![cfg(target_arch="wasm32")]
-use presskit_core::{App,Effect,Hit,Scene,Stage,flash_time};
+use presskit_core::{App,Cursor,Effect,Hit,Input,Scene,Stage,flash_time};
 use presskit_renderer::{Layer,Renderer};
 use presskit_renderer::background::{BackgroundArt,BackgroundTimeline};
 use presskit_renderer::foreground::{ForegroundArt,ForegroundTimeline};
@@ -46,7 +46,7 @@ impl Capture{
 pub struct WebPlayer{
     app:App,canvas:HtmlCanvasElement,surface:wgpu::Surface<'static>,device:wgpu::Device,queue:wgpu::Queue,
     config:wgpu::SurfaceConfiguration,renderer:Renderer,images:HashMap<String,(Layer,u64)>,video:Option<Layer>,
-    photo:String,layered:bool,serial:u64,control_y:f32,video_stamp:f64,last_foreground:Option<String>,background:Option<BackgroundArt>,foreground:Option<ForegroundArt>,pack:Option<ControlPack>,launcher:Vec<Layer>,native_launcher:Option<presskit_renderer::launcher::LauncherArt>,controls:ControlCache,mouse:Option<(f64,f64)>,pressed:bool,pending_menu:Option<Hit>,
+    photo:String,layered:bool,serial:u64,control_y:f32,video_stamp:f64,last_foreground:Option<String>,background:Option<BackgroundArt>,foreground:Option<ForegroundArt>,pack:Option<ControlPack>,launcher:Vec<Layer>,native_launcher:Option<presskit_renderer::launcher::LauncherArt>,controls:ControlCache,mouse:Option<(f64,f64)>,pending_menu:Option<Hit>,
     // Keep the owning WebGPU context alive until all surface/device resources drop.
     capture_requested:bool,surface_capture:Option<Capture>,
     _instance:wgpu::Instance,
@@ -74,7 +74,7 @@ impl WebPlayer{
         canvas.set_width(w);canvas.set_height(h);
         surface.configure(&device,&config);
         let renderer=Renderer::new(&device,&queue,config.format,VS,FS,"vertexMain","fragmentMain");
-        Ok(Self{app:App::default(),canvas,surface,device,queue,config,renderer,images:HashMap::new(),video:None,photo:String::new(),layered,serial:0,control_y:-1.,video_stamp:-1.,last_foreground:None,background:None,foreground:None,pack:None,launcher:vec![],native_launcher:None,controls:ControlCache::default(),mouse:None,pressed:false,pending_menu:None,capture_requested:false,surface_capture:None,_instance:instance})
+        Ok(Self{app:App::default(),canvas,surface,device,queue,config,renderer,images:HashMap::new(),video:None,photo:String::new(),layered,serial:0,control_y:-1.,video_stamp:-1.,last_foreground:None,background:None,foreground:None,pack:None,launcher:vec![],native_launcher:None,controls:ControlCache::default(),mouse:None,pending_menu:None,capture_requested:false,surface_capture:None,_instance:instance})
     }
     pub fn resize(&mut self,w:u32,h:u32){let (w,h)=presskit_core::layout::fit_surface(w,h,self.device.limits().max_texture_dimension_2d);if (w,h)!=(self.config.width,self.config.height){self.canvas.set_width(w);self.canvas.set_height(h);self.config.width=w;self.config.height=h;self.surface.configure(&self.device,&self.config);}}
     pub fn advance(&mut self,ms:f64){
@@ -95,17 +95,28 @@ impl WebPlayer{
     pub fn controls_y(&self)->f64{self.app.controls.y}
     pub fn gallery_counter(&self)->String{self.app.gallery.counter()}
     pub fn media_time(&self,position:f64,duration:f64)->String{format!("{}/{}",flash_time(position),flash_time(duration))}
-    pub fn pointer(&mut self){self.app.controls.activity();}
-    pub fn pointer_at(&mut self,x:f64,y:f64,pressed:bool){self.pointer();self.mouse=Stage::fit(self.config.width.into(),self.config.height.into()).point(x,y);self.pressed=pressed;}
+    fn track(&mut self,x:f64,y:f64,input:Input)->Option<Hit>{
+        self.app.controls.activity();
+        self.mouse=Stage::fit(self.config.width.into(),self.config.height.into()).point(x,y);
+        self.app.pointer(self.mouse,input)
+    }
+    pub fn pointer_move(&mut self,x:f64,y:f64){self.track(x,y,Input::Move);}
+    pub fn pointer_down(&mut self,x:f64,y:f64){self.track(x,y,Input::Down);}
+    pub fn pointer_up(&mut self,x:f64,y:f64){
+        let Some(h)=self.track(x,y,Input::Up) else{return;};
+        if !self.input_ready(){return;}
+        if self.app.steady_menu_frame(h).is_some(){self.pending_menu=Some(h);}
+        else{self.pending_menu=None;self.app.activate(h,self.mouse.map_or(0.,|p|p.0));}
+    }
+    /// The pointer left the page or its gesture was cancelled.
+    pub fn pointer_leave(&mut self){self.mouse=None;self.app.pointer_cancel();}
+    pub fn cursor(&self)->String{match self.app.cursor(self.mouse){Cursor::Hidden=>"none",Cursor::Arrow=>"default",Cursor::Hand=>"pointer"}.into()}
+    pub fn music_level(&self)->f64{presskit_core::sound::MUSIC_LEVEL}
     pub fn install_background(&mut self,bytes:&[u8])->Result<(),JsValue>{self.background=Some(BackgroundArt::new(BackgroundTimeline::read(bytes).map_err(error)?));Ok(())}
     pub fn install_foreground(&mut self,bytes:&[u8])->Result<bool,JsValue>{let art=ForegroundArt::new(ForegroundTimeline::read(bytes).map_err(error)?);let menu_required=art.needs_menu();self.foreground=Some(art);Ok(menu_required)}
     pub fn install_menu(&mut self,bytes:&[u8])->Result<(),JsValue>{self.foreground.as_mut().ok_or_else(||JsValue::from_str("foreground missing"))?.install_menu(bytes).map_err(error)}
     pub fn install_launcher(&mut self,bytes:&[u8])->Result<(),JsValue>{if bytes.starts_with(b"PKL2"){self.native_launcher=Some(presskit_renderer::launcher::LauncherArt::read(bytes,&self.renderer,&self.device,&self.queue).map_err(error)?);}else{let pack=ControlPack::read_launcher(bytes).map_err(error)?;self.launcher=pack.launcher_layers(&self.renderer,&self.device,&self.queue);}Ok(())}
     pub fn install_controls(&mut self,bytes:&[u8])->Result<(),JsValue>{self.pack=Some(ControlPack::read(bytes).map_err(error)?);self.controls.clear();Ok(())}
-    pub fn click(&mut self,x:f64,y:f64){self.pointer();if !self.input_ready(){return;}if let Some((x,y))=Stage::fit(self.config.width.into(),self.config.height.into()).point(x,y){let h=self.app.hit(x,y);
-            if self.app.steady_menu_frame(h).is_some(){self.pending_menu=Some(h);}
-            else{self.pending_menu=None;self.app.activate(h,x);}
-        }}
     pub fn key(&mut self,key:&str){match key{
         "Enter" if self.app.scene()==Scene::Launcher=>self.app.activate(Hit::Accept,0.),
         "Escape" if self.app.scene()==Scene::Intro=>self.media_complete(),
@@ -114,7 +125,7 @@ impl WebPlayer{
     pub fn xml_loaded(&mut self,paths:Array){if self.app.scene()!=Scene::Gallery||self.app.rewinding{return;}self.app.xml_loaded(paths.iter().filter_map(|v|v.as_string()).filter(|v|v.starts_with("payload/screens/")&&!v.contains("..")).collect());}
     pub fn effects(&mut self)->Array{
         let out=Array::new();for e in self.app.effects(){let p=match e{
-            Effect::Fullscreen=>pair("fullscreen",""),Effect::Quit=>pair("quit",""),Effect::Play(p)=>{self.video=None;pair("play",p)},Effect::StopVideo=>{self.video=None;pair("stop","")},Effect::ToggleVideo=>pair("toggle",""),Effect::Seek(v)=>pair("seek",&v.to_string()),Effect::Music(on)=>pair("music",if on{"1"}else{"0"}),Effect::Sound(id)=>pair("sound",&id.to_string()),Effect::Open(p)=>pair("open",p),Effect::ReadXml(p)=>{self.photo.clear();pair("xml",p)},Effect::Image(p)=>{self.photo=p.clone();pair("image",&p)}};out.push(&p);}out
+            Effect::Fullscreen=>pair("fullscreen",""),Effect::Quit=>pair("quit",""),Effect::Play(p)=>{self.video=None;pair("play",p)},Effect::StopVideo=>{self.video=None;pair("stop","")},Effect::ToggleVideo=>pair("toggle",""),Effect::Seek(v)=>pair("seek",&v.to_string()),Effect::Music(on)=>pair("music",if on{"1"}else{"0"}),Effect::Sound(cue)=>pair("sound",&cue.encode()),Effect::Open(p)=>pair("open",p),Effect::ReadXml(p)=>{self.photo.clear();pair("xml",p)},Effect::Image(p)=>{self.photo=p.clone();pair("image",&p)}};out.push(&p);}out
     }
     fn foreground_on(&self)->bool{self.layered&&self.foreground.is_some()&&matches!(self.app.scene(),Scene::Transition|Scene::Welcome|Scene::Wallpapers|Scene::Videos|Scene::Screens)}
     fn plan(&self)->AssetPlan{
@@ -197,6 +208,7 @@ impl WebPlayer{
         while self.images.len()>32||self.cache_bytes()>96.*1024.*1024.{let used=self.paths();let victim=self.images.iter().filter(|(k,_)|!used.contains(k)&&self.last_foreground.as_ref()!=Some(*k)).min_by_key(|(_,(_,s))|*s).map(|(k,_)|k.clone());if let Some(key)=victim{self.images.remove(&key);}else{break;}}
     }
     pub fn draw(&mut self,video:HtmlVideoElement,stamp:f64)->Result<(),JsValue>{
+        let (hit,pressed)=self.app.visual(self.mouse);
         let media=matches!(self.app.scene(),Scene::Intro|Scene::Video)&&!self.app.playing;
         let paused=video.paused();let progress=if video.duration().is_finite()&&video.duration()>0.{(video.current_time()/video.duration()).clamp(0.,1.) as f32}else{0.};
         if media&&video.ready_state()>=2&&video.video_width()>0&&(self.video.is_none()||stamp!=self.video_stamp){
@@ -208,12 +220,12 @@ impl WebPlayer{
         }
         if matches!(self.app.scene(),Scene::Video|Scene::Gallery){
             let gallery=self.app.scene()==Scene::Gallery;let text=if gallery{self.app.gallery.counter()}else{self.media_time(video.current_time(),if video.duration().is_finite(){video.duration()}else{0.})};
-            let hit=self.mouse.map(|(x,y)|self.app.hit(x,y)).unwrap_or(Hit::None);let states=presskit_core::control_states(hit,self.pressed);
+            let states=presskit_core::control_states(hit,pressed);
             self.controls.update(self.pack.as_ref(),&self.renderer,&self.device,&self.queue,ControlVisual{y:self.app.controls.y as f32,gallery,paused,progress,text,states});
         }else{self.controls.clear();}
         let fg_on=self.foreground_on();if fg_on{self.foreground.as_mut().unwrap().update(&self.renderer,&self.queue,self.app.frame);}
-        if fg_on{let selected=match self.mouse.map(|(x,y)|self.app.hit(x,y)){Some(Hit::Trailer(id)|Hit::Thumbnail(id)|Hit::Wallpaper(id))=>id,Some(Hit::Quit)=>255,Some(Hit::Website)=>240,Some(Hit::Screens)=>241,Some(Hit::Videos)=>242,Some(Hit::Wallpapers)=>243,_=>0};self.foreground.as_mut().unwrap().update_menu(&self.renderer,&self.device,&self.queue,selected,self.pressed);}
-        if self.app.scene()==Scene::Launcher{if let Some(a)=&mut self.native_launcher{let hit=self.mouse.map(|(x,y)|self.app.hit(x,y));let selected=match hit{Some(Hit::Accept)=>1,Some(Hit::Decline)=>2,_=>0};a.update(&self.renderer,&self.queue,selected,self.pressed);}}
+        if fg_on{let selected=match hit{Hit::Trailer(id)|Hit::Thumbnail(id)|Hit::Wallpaper(id)=>id,Hit::Quit=>255,Hit::Website=>240,Hit::Screens=>241,Hit::Videos=>242,Hit::Wallpapers=>243,_=>0};self.foreground.as_mut().unwrap().update_menu(&self.renderer,&self.device,&self.queue,selected,pressed);}
+        if self.app.scene()==Scene::Launcher{if let Some(a)=&mut self.native_launcher{let selected=match hit{Hit::Accept=>1,Hit::Decline=>2,_=>0};a.update(&self.renderer,&self.queue,selected,pressed);}}
         let paths=self.visible_paths();self.serial+=1;
         for p in &paths{if let Some((layer,used))=self.images.get_mut(p){*used=self.serial;if p.contains("_controls/")&&self.control_y!=self.app.controls.y as f32{self.renderer.reposition(&self.device,layer,[200.,self.app.controls.y as f32,880.,90.]);}}}
         self.control_y=self.app.controls.y as f32;

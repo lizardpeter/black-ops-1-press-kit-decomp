@@ -3,10 +3,12 @@
 pub mod gallery;
 pub mod assets;
 pub mod layout;
+pub mod sound;
 pub mod timeline;
 pub use gallery::Gallery;
 pub use layout::{Hit, hit_menu, hit_launcher, hit_media, Stage};
-pub use timeline::{App, Effect, Scene, Background, Controls};
+pub use timeline::{App, Cursor, Effect, Scene, Background, Controls};
+pub use sound::{Cue, Input};
 
 pub const INTRO: &str = "payload/intro/IntroSeq.mp4";
 pub const WEBSITE: &str = "http://www.callofduty.com";

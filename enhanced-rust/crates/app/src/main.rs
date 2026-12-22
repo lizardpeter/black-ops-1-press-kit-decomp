@@ -1,6 +1,6 @@
 mod media;
 use media::Media;
-use presskit_core::{App,Effect,Hit,Scene,Stage};
+use presskit_core::{App,Cursor,Effect,Hit,Input,Scene,Stage};
 use presskit_renderer::{Renderer,Layer};
 use presskit_renderer::background::{BackgroundArt,BackgroundTimeline};
 use presskit_renderer::foreground::{ForegroundArt,ForegroundTimeline};
@@ -66,8 +66,18 @@ impl Gpu{
         self.queue.submit([encoder.finish()]);frame.present();
     }
 }
-struct Host{root:PathBuf,app:App,gpu:Option<Gpu>,pointer:(f64,f64),last:Instant,photo:Option<String>,media:Media,pressed:bool}
+struct Host{root:PathBuf,app:App,gpu:Option<Gpu>,pointer:Option<(f64,f64)>,last:Instant,photo:Option<String>,media:Media,cursor:Option<Cursor>}
+/// Hand a file or web page to the operating system, like the original getURL.
+fn open_external(target:&std::ffi::OsStr)->std::io::Result<()>{
+    let program=if cfg!(windows){"explorer"}else if cfg!(target_os="macos"){"open"}else{"xdg-open"};
+    let mut child=std::process::Command::new(program).arg(target).spawn()?;
+    std::thread::spawn(move||{let _=child.wait();});Ok(())
+}
 impl Host{
+    fn point(&self)->Option<(f64,f64)>{
+        let s=self.gpu.as_ref()?.window.inner_size();let (x,y)=self.pointer?;
+        Stage::fit(s.width.into(),s.height.into()).point(x,y)
+    }
     fn dispatch(&mut self,event_loop:&ActiveEventLoop){
         for effect in self.app.effects(){match effect{
             Effect::Quit=>event_loop.exit(),
@@ -85,8 +95,13 @@ impl Host{
             Effect::ToggleVideo=>{if let Err(e)=self.media.toggle(){eprintln!("pause: {e}");}},
             Effect::Seek(v)=>{if let Err(e)=self.media.seek(v){eprintln!("seek: {e}");}},
             Effect::Music(on)=>self.media.music(&self.root.join("art/sounds/1.mp3"),on),
-            Effect::Sound(id)=>self.media.sound(&self.root.join(format!("art/sounds/{id}.mp3"))),
-            e=>eprintln!("Host effect pending integration: {e:?}")
+            Effect::Sound(cue)=>self.media.sound(&self.root.join(format!("art/sounds/{}.mp3",cue.sound)),&cue),
+            Effect::Open(target)=>{
+                let result=if target.starts_with("http"){open_external(target.as_ref())}
+                    // Build the path from components: Explorer needs native separators.
+                    else{open_external(target.split('/').fold(self.root.clone(),|p,s|p.join(s)).as_os_str())};
+                if let Err(e)=result{eprintln!("open {target}: {e}");}
+            }
         }}
     }
 }
@@ -101,10 +116,11 @@ impl ApplicationHandler for Host{
         match event{
             WindowEvent::CloseRequested=>ev.exit(),
             WindowEvent::Resized(s)=>if let Some(g)=&mut self.gpu{g.resize(s.width,s.height);},
-            WindowEvent::CursorMoved{position,..}=>{self.pointer=(position.x,position.y);self.app.controls.activity();}
-            WindowEvent::MouseInput{state:ElementState::Pressed,button:MouseButton::Left,..}=>{self.pressed=true;}
-            WindowEvent::MouseInput{state:ElementState::Released,button:MouseButton::Left,..}=>{self.pressed=false;
-                if let Some(g)=&self.gpu{let s=g.window.inner_size();if let Some((x,y))=Stage::fit(s.width.into(),s.height.into()).point(self.pointer.0,self.pointer.1){let h=self.app.hit(x,y);self.app.activate(h,x);}}
+            WindowEvent::CursorMoved{position,..}=>{self.pointer=Some((position.x,position.y));self.app.controls.activity();let p=self.point();self.app.pointer(p,Input::Move);}
+            WindowEvent::CursorLeft{..}=>{self.pointer=None;self.app.pointer(None,Input::Move);}
+            WindowEvent::MouseInput{state:ElementState::Pressed,button:MouseButton::Left,..}=>{self.app.controls.activity();let p=self.point();self.app.pointer(p,Input::Down);}
+            WindowEvent::MouseInput{state:ElementState::Released,button:MouseButton::Left,..}=>{
+                let p=self.point();if let Some(h)=self.app.pointer(p,Input::Up){self.app.activate(h,p.map_or(0.,|p|p.0));}
             }
             WindowEvent::KeyboardInput{event,..} if event.state==ElementState::Pressed=>{
                 use winit::keyboard::{Key,NamedKey};
@@ -119,7 +135,11 @@ impl ApplicationHandler for Host{
             }
             WindowEvent::RedrawRequested=>{
                 let now=Instant::now();self.app.advance((now-self.last).as_secs_f64()*1000.);self.last=now;if self.media.update(){self.app.media_complete();self.media.stop();}self.dispatch(ev);
-                if let Some(g)=&mut self.gpu{let size=g.window.inner_size();let hit=Stage::fit(size.width.into(),size.height.into()).point(self.pointer.0,self.pointer.1).map(|(x,y)|self.app.hit(x,y)).unwrap_or(Hit::None);g.draw(&self.root,&self.app,&self.photo,&self.media,presskit_core::control_states(hit,self.pressed),hit,self.pressed);}
+                let point=self.point();let (hit,pressed)=self.app.visual(point);let cursor=self.app.cursor(point);
+                if let Some(g)=&mut self.gpu{
+                    if self.cursor!=Some(cursor){self.cursor=Some(cursor);g.window.set_cursor_visible(cursor!=Cursor::Hidden);g.window.set_cursor(if cursor==Cursor::Hand{winit::window::CursorIcon::Pointer}else{winit::window::CursorIcon::Default});}
+                    g.draw(&self.root,&self.app,&self.photo,&self.media,presskit_core::control_states(hit,pressed),hit,pressed);
+                }
             }
             _=>{}
         }
@@ -130,5 +150,5 @@ impl ApplicationHandler for Host{
 fn main(){
     let root=std::env::args_os().nth(1).map(PathBuf::from).expect("usage: presskit-app <prepared assets>");
     let event_loop=EventLoop::new().expect("event loop");
-    let mut host=Host{root,app:App::default(),gpu:None,pointer:(0.,0.),last:Instant::now(),photo:None,media:Media::default(),pressed:false};event_loop.run_app(&mut host).expect("run");
+    let mut host=Host{root,app:App::default(),gpu:None,pointer:None,last:Instant::now(),photo:None,media:Media::default(),cursor:None};event_loop.run_app(&mut host).expect("run");
 }
