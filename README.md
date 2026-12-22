@@ -4,13 +4,14 @@ A reconstruction of the 2010 press kit CD-ROM: its Flash launcher and menus, reb
 
 **[Open it in your browser](https://lizardpeter.github.io/black-ops-1-press-kit-decomp/)** (needs WebGPU)
 
-All 73 authored script functions are reconstructed, and the result was compared on screen and by audio level with the original movies running in a Flash emulator: see [docs/original-comparison.md](docs/original-comparison.md).
+**The original scripts are fully matched:** all 23 of them, with 73 functions, compile from readable source to the exact original bytecode ([docs/matching.md](docs/matching.md)). The native versions were compared on screen and by audio level with the original movies running in a Flash emulator: see [docs/original-comparison.md](docs/original-comparison.md).
 
-## Three builds
+## What is here
 
-| directory | what it is |
+| directory | contents |
 |---|---|
 | `enhanced-rust/` | **Main target.** Rust and wgpu, for browsers (WebAssembly/WebGPU) and desktop. Drawn from the original vector and bitmap data at any resolution. Adds working menu music and removes the original's flashing menu transitions. |
+| `faithful/actionscript/` | The matching source of the original movie, with a compiler that proves it. |
 | `faithful/` | C++17 logic and a Qt 6 player that reproduce the original, bugs included. |
 | `enhanced/` | The same C++ player with opt-in fixes. |
 

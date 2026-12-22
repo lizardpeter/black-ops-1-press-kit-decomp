@@ -1,0 +1,12 @@
+autoPlay = true;
+autoRewind = true;
+autoSize = false;
+bufferTime = 0.1;
+contentPath = "";
+isLive = false;
+maintainAspectRatio = true;
+skin = "";
+skinAutoHide = false;
+totalTime = 0;
+version_1_0_2 = "";
+volume = 100;

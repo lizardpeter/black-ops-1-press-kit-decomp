@@ -2,9 +2,9 @@ name: check
 on:
   workflow_dispatch:
   push:
-    paths: ['faithful/**', 'enhanced/**', 'CMakeLists.txt', 'records/**', 'tools/swf/verify_records.py', '.github/workflows/check.yml']
+    paths: ['faithful/**', 'enhanced/**', 'CMakeLists.txt', 'records/**', 'tools/swf/**', 'target.toml', '.github/workflows/check.yml']
   pull_request:
-    paths: ['faithful/**', 'enhanced/**', 'CMakeLists.txt', 'records/**', 'tools/swf/verify_records.py']
+    paths: ['faithful/**', 'enhanced/**', 'CMakeLists.txt', 'records/**', 'tools/swf/**', 'target.toml']
 jobs:
   check:
     strategy:
@@ -16,6 +16,14 @@ jobs:
       - name: Verify original AVM1 function identities
         if: runner.os == 'Linux'
         run: python3 tools/swf/verify_records.py analysis
+      - name: Compile the ActionScript source and match the original movies byte for byte
+        if: runner.os == 'Linux'
+        run: |
+          python3 tools/swf/test_match.py
+          python3 tools/fetch_originals.py launcher /tmp/originals
+          python3 tools/fetch_originals.py presskit /tmp/originals
+          python3 tools/swf/match.py /tmp/originals
+          git diff --exit-code records/matching.tsv
       - run: cmake -S . -B build
       - run: cmake --build build --config Release
       - run: ctest --test-dir build -C Release --output-on-failure
