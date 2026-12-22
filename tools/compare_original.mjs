@@ -28,7 +28,7 @@ const server=http.createServer(async(q,r)=>{
  }catch{r.statusCode=404;r.end();}
 });
 await new Promise(ok=>server.listen(0,'127.0.0.1',ok));
-const browser=await chromium.launch({...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{channel:'chrome'}),headless:false,args:['--autoplay-policy=no-user-gesture-required']});
+const browser=await chromium.launch({...(process.env.CHROME_PATH?{executablePath:process.env.CHROME_PATH}:{channel:'chrome'}),headless:false,args:['--autoplay-policy=no-user-gesture-required','--use-angle=swiftshader','--enable-unsafe-swiftshader']});
 const page=await browser.newPage({viewport:{width:1280,height:720}});
 await page.route('**/*.mp4',r=>r.abort());
 await page.addInitScript(()=>{
@@ -47,8 +47,10 @@ const wait=ms=>page.waitForTimeout(ms),park=()=>page.mouse.move(700,15);
 const click=async(x,y)=>{await page.mouse.move(x,y);await wait(250);await page.mouse.down();await wait(80);await page.mouse.up();};
 const shot=async name=>{await wait(400);await page.screenshot({path:path.join(out,name+'.png')});};
 await page.goto(`http://127.0.0.1:${server.address().port}/`);await page.waitForSelector('ruffle-player');await wait(6000);await shot('launcher');
+// Fail loudly instead of comparing pictures of the launcher.
+const loaded=page.waitForResponse(r=>r.url().endsWith('/COD7-DVD.swf'),{timeout:15000});
 const start=await page.evaluate(()=>performance.now()/1000);
-await click(143,226);await wait(16000);await park();await shot('welcome');
+await click(143,226);await loaded;await wait(16000);await park();await shot('welcome');
 for(const [name,y] of [['wallpapers',180],['videos',300],['screens',420]]){await click(330,y);await wait(1500);await park();await shot(name);}
 await page.mouse.move(580,200);await shot('screens-hover');await click(580,200);await wait(3000);await page.mouse.move(640,600);await wait(1200);await shot('gallery-1');
 await click(1000,635);await wait(1500);await click(330,300);await wait(1500);await page.mouse.move(620,250);await shot('videos-hover');
